@@ -17,7 +17,7 @@ from dataclasses import InitVar, dataclass, field, fields
 from functools import wraps
 from inspect import Parameter, signature
 from pathlib import Path
-from typing import Any, Literal, TypeAlias, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypedDict, cast
 
 import regex as re
 from pydantic import ConfigDict, Field, field_validator, model_validator
@@ -265,6 +265,9 @@ class _CacheEngineOverrides(TypedDict, total=False):
     disable_hybrid_kv_cache_manager: bool
     mm_processor_cache_gb: float
     mamba_ssm_cache_dtype: str
+    # vLLM EngineArgs UVA weight offload inputs (OffloadConfig/UVAOffloadConfig).
+    cpu_offload_gb: float
+    offload_backend: str
 
 
 class _SchedulerEngineOverrides(TypedDict, total=False):
@@ -745,6 +748,10 @@ class OmniStageCacheConfig(_TrackExplicitConfigFields, VllmCacheConfig):
     mm_processor_cache_gb: float | None = Field(default=None, ge=0.0)
     # Hybrid-mamba SSM state dtype ("auto"/"float32"); vLLM CacheConfig field.
     mamba_ssm_cache_dtype: str | None = None
+    # vLLM EngineArgs offload inputs; projected to EngineArgs, which builds
+    # VllmConfig.offload_config. None preserves the upstream default.
+    cpu_offload_gb: float | None = Field(default=None, ge=0.0)
+    offload_backend: str | None = None
 
 
 @_enforce_keyword_only_init
@@ -837,6 +844,12 @@ class OmniStageRuntimeConfig:
 @config(kw_only=True)
 class OmniStageParallelConfig(_TrackExplicitConfigFields, VllmParallelConfig):
     """Common per-stage distributed parallelism behavior."""
+
+    if TYPE_CHECKING:
+        # ParallelConfig is skipped by the commit mypy hook. Restate the
+        # fields this validator reads and writes so that check can type them.
+        data_parallel_size: int
+        world_size: int
 
     # EngineArgs intentionally leaves these unresolved. The upstream terminal
     # ParallelConfig defaults (rank 0, local size 1, port 29550, worker
