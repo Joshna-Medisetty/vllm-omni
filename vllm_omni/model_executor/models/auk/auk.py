@@ -165,15 +165,20 @@ class AuKForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP, Sup
         input_tokens: list[int],
         mm_features: list[MultiModalFeatureSpec] | None = None,
         *,
-        hf_config: PretrainedConfig,
-        image_grid_thw: list[list[int]] | torch.Tensor,
-        video_grid_thw: list[list[int]] | torch.Tensor,
+        hf_config: PretrainedConfig | None = None,
+        image_grid_thw: list[list[int]] | torch.Tensor | None = None,
+        video_grid_thw: list[list[int]] | torch.Tensor | None = None,
         second_per_grid_ts: list[float] | None = None,
         context_len: int = 0,
         seq_len: int | None = None,
         audio_feature_lengths: torch.Tensor | None = None,
         use_audio_in_video: bool = False,
     ) -> tuple[torch.Tensor, int]:
+        # The V2 runner (worker_v2/staged_writes.py init_prefill_positions)
+        # calls this with (input_tokens, mm_features) only: use the thinker's
+        # native audio-aware MRoPE implementation.
+        if hf_config is None:
+            return self.thinker.get_mrope_input_positions(input_tokens, mm_features or [])
         # The omni runner filters kwargs by this signature (the extended
         # Qwen2.5-Omni form); the unified Qwen2.5-Omni class implements the
         # audio-aware position math without touching instance state.
