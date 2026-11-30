@@ -70,10 +70,23 @@ class LingBotVideoRMSNorm(nn.Module):
 
 
 def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
-    """Apply complex RoPE to `(B, S, H, D)` attention tensors."""
+    """Apply RoPE to `(B, S, H, D)` attention tensors.
+
+    Real-valued equivalent of the complex rotation ``x_c * freqs_cis``: the
+    interleaved (re, im) pairs of ``x`` are rotated by (cos, sin). ``freqs_cis``
+    is either a float tensor of shape ``(B, S, D/2, 2)`` holding (cos, sin) or a
+    legacy complex tensor of shape ``(B, S, D/2)``. Avoids complex dtypes in
+    compiled regions (Inductor on non-CUDA backends).
+    """
     with torch.amp.autocast(device_type=x.device.type, enabled=False):
-        x_c = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
-        out = torch.view_as_real(x_c * freqs_cis.unsqueeze(2)).flatten(3)
+        xf = x.float().reshape(*x.shape[:-1], -1, 2)
+        x_re, x_im = xf.unbind(-1)
+        f = freqs_cis.unsqueeze(2)
+        if torch.is_complex(f):
+            cos, sin = f.real, f.imag
+        else:
+            cos, sin = f.float().unbind(-1)
+        out = torch.stack([x_re * cos - x_im * sin, x_re * sin + x_im * cos], dim=-1).flatten(3)
         return out.type_as(x)
 
 
@@ -98,7 +111,7 @@ class LingBotVideoRotaryEmbedding(nn.Module):
         return freqs_cis
 
     def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
-        # position_ids: (S, 3) int -> (S, head_dim/2) complex64
+        # position_ids: (S, 3) int -> (S, head_dim/2, 2) float32 (cos, sin)
         device = position_ids.device
         max_vals = position_ids.max(dim=0).values.tolist()
         needs_rebuild = self.freqs_cis is None or any(
@@ -113,7 +126,8 @@ class LingBotVideoRotaryEmbedding(nn.Module):
         elif self.freqs_cis[0].device != device:
             self.freqs_cis = [freqs_cis.to(device) for freqs_cis in self.freqs_cis]
 
-        return torch.cat([self.freqs_cis[i][position_ids[:, i]] for i in range(len(self.axes_dims))], dim=-1)
+        freqs = torch.cat([self.freqs_cis[i][position_ids[:, i]] for i in range(len(self.axes_dims))], dim=-1)
+        return torch.view_as_real(freqs).contiguous()
 
 
 def make_joint_position_ids(text_len: int, grid_t: int, grid_h: int, grid_w: int, device: torch.device) -> torch.Tensor:
@@ -860,7 +874,7 @@ class LingBotVideoTransformer3DModel(ModelMixin, ConfigMixin):
         if packed_batch:
             rotary = torch.cat(rotary_parts, dim=0).unsqueeze(0)
         else:
-            rotary = torch.stack(rotary_parts, dim=0)  # (B, S, head_dim/2) complex64
+            rotary = torch.stack(rotary_parts, dim=0)  # (B, S, head_dim/2, 2) float32 (cos, sin)
 
         parallel_config = getattr(self, "_parallel_config", None)
         use_packed_attention = parallel_config is not None
@@ -916,7 +930,7 @@ class LingBotVideoTransformer3DModel(ModelMixin, ConfigMixin):
                         torch.zeros(
                             rotary.shape[0],
                             padding_size,
-                            rotary.shape[2],
+                            *rotary.shape[2:],
                             device=rotary.device,
                             dtype=rotary.dtype,
                         ),
