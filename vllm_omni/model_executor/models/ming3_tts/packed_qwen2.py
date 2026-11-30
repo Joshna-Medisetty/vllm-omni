@@ -46,6 +46,15 @@ class PackedQwen2:
         if current_platform.is_xpu():
             from vllm._xpu_ops import xpu_ops
 
+            try:
+                import vllm_xpu_kernels.flash_attn_interface as _xfa
+
+                # Split-K spec decode has no eager fallback. Force the varlen path.
+                if getattr(_xfa, "_SPEC_DECODE_MAX_QLEN", 1) > 1:
+                    _xfa._SPEC_DECODE_MAX_QLEN = 1
+            except ImportError:
+                pass
+
             flash_attn_varlen_func = xpu_ops.flash_attn_varlen_func
             fa_version = 2
         else:
