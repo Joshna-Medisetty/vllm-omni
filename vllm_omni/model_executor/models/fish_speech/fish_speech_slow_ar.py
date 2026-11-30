@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Fish Speech S2 Pro -- Slow AR model (Stage 0).
 
 Uses vLLM's ``Qwen3Model`` as the transformer backbone.  Adds:
@@ -174,6 +177,9 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
     Stage 0: text → semantic tokens (+ residual codebook codes via Fast AR).
     """
 
+    # Set to True by OmniModelState when current-step (eager) Talker-MTP is active.
+    eager_frames_active = False
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.vllm_config = vllm_config
@@ -201,6 +207,8 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         # MTP eager on NPU to fall back to native (non-graph) execution. Mirrors
         # the 310P patch for Qwen3-TTS (talker_mtp_graph_safe=False).
         self.talker_mtp_graph_safe = not current_omni_platform.is_npu()
+        # MRv2: declare current-step Talker-MTP (deferred MTP is unsupported).
+        self.has_talker_mtp = True
 
         # Qwen3 transformer backbone.
         self.model = Qwen3Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
@@ -344,6 +352,25 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         info_dicts = kwargs.get("model_intermediate_buffer")
         if info_dicts is None:
             info_dicts = kwargs.get("runtime_additional_information") or []
+
+        spans = kwargs.get("request_token_spans")
+        if getattr(self, "eager_frames_active", False) and spans is not None:
+            # MRv2 current-step MTP: MTPState.post_sample fills these rows
+            # with the sampled frame codes and validity after sampling.
+            num_tokens = int(spans[-1][1]) if spans else 0
+            eager_mm: dict[str, Any] = {
+                "codes": {
+                    "audio": torch.zeros(
+                        (num_tokens, self._num_codebooks),
+                        dtype=torch.long,
+                        device=hidden.device,
+                    )
+                },
+                "meta": {
+                    "codec_frame_valid": torch.zeros((num_tokens,), dtype=torch.int8, device=hidden.device),
+                },
+            }
+            return OmniOutput(text_hidden_states=hidden, multimodal_outputs=eager_mm)
 
         audio_codes_list: list[torch.Tensor] = []
         for info in info_dicts:
@@ -712,6 +739,20 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         inputs_embeds_out = torch.where(semantic_mask.unsqueeze(-1), norm_embeds, inputs_embeds_out)
 
         return inputs_embeds_out, audio_codes.to(dtype=torch.long)
+
+    # MRv2 current-step MTP contract (mirrors Qwen3-TTS talker).
+    mtp = talker_mtp
+
+    @property
+    def mtp_output_key(self) -> tuple[str, str]:
+        return self.talker_mtp_output_key
+
+    @property
+    def mtp_graph_safe(self) -> bool:
+        return self.talker_mtp_graph_safe
+
+    def mtp_frame_valid(self, layer0: torch.Tensor) -> torch.Tensor:
+        return (layer0 >= self._semantic_begin_id) & (layer0 <= self._semantic_end_id)
 
     # -------------------- Prompt length estimation --------------------
 
